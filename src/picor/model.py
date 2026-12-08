@@ -65,7 +65,7 @@ from picor.formula import Molecule
 from picor.isotopes import IsotopeTable, element_of
 from picor.labels import LabelItems, parse_label
 from picor.resolution import gain_distribution, min_mass_difference
-from picor.solve import forward_substitution
+from picor.solve import SOLVERS, solve
 
 _logger = logging.getLogger(__name__)
 
@@ -176,29 +176,62 @@ class CorrectionModel:
                     break
         return tuple(k for k in range(len(self.labels)) if k in dependent)
 
-    def apply(self, values: np.ndarray, clip: bool = True) -> np.ndarray:
+    @property
+    def triangular(self) -> bool:
+        """True when no species lands in a lighter or equally heavy other channel
+        (always without tracer purity); forward substitution needs this."""
+        n = len(self.labels)
+        for i in range(n):
+            for j in range(n):
+                if j != i and self.nominal_shift[j] <= self.nominal_shift[i]:
+                    if self.matrix[j, i] != 0:
+                        return False
+        return True
+
+    def resolve_solver(self, solver: str | None, clip: bool = True) -> str:
+        """The solver `apply` uses: given, or 'substitution' for a triangular K
+        and otherwise 'nnls' (with `clip`) or 'exact' (without)."""
+        if solver is None:
+            if self.triangular:
+                return "substitution"
+            return "nnls" if clip else "exact"
+        if solver not in SOLVERS:
+            raise ValueError(f"Unknown solver {solver!r}; use one of {SOLVERS}")
+        if solver == "substitution" and not self.triangular:
+            raise ValueError(
+                "Forward substitution needs a triangular correction matrix; with "
+                "tracer purity use solver 'exact' or 'nnls'"
+            )
+        return solver
+
+    def apply(
+        self, values: np.ndarray, clip: bool = True, solver: str | None = None
+    ) -> np.ndarray:
         """Correct measured values (samples x labels, in `labels` order).
 
-        With `clip`, each channel is set to 0 when a subtraction makes it
-        negative, as in PICor 1.2.1 (see `picor.solve`).
+        See `picor.solve` for the solvers and `resolve_solver` for the
+        default. With 'substitution' and `clip`, each channel is set to 0
+        when a subtraction makes it negative, as in PICor 1.2.1.
         """
-        return forward_substitution(
-            self.matrix, values, self.order, self.nominal_shift, clip=clip
+        return solve(
+            self.matrix, values, self.order, self.nominal_shift,
+            self.resolve_solver(solver, clip), clip=clip,
         )
 
     def apply_bounds(
-        self, values: np.ndarray, clip: bool = True
+        self, values: np.ndarray, clip: bool = True, solver: str | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
         """Lowest and highest corrected values over every split of merged peaks.
 
         A split only changes the K column of its merged species, linearly in
         the weights. The solution of y = K x is then a ratio of two linear
         functions of each weight, which is monotonic, so the extremes are at
-        the pure alternatives; all their combinations are tried. Exact with
-        `clip=False`; with clipping they are the extremes of the clipped
-        solutions of those combinations. Without merged channels both equal
-        `apply`.
+        the pure alternatives; all their combinations are tried. Exact for the
+        exact solution (solver 'exact', or 'substitution' without clipping);
+        with clipping or 'nnls' they are the extremes over those combinations.
+        Without merged channels both equal `apply`.
         """
+        solver = self.resolve_solver(solver, clip)
         merged = list(self.merged_columns)
         low = high = None
         for choice in itertools.product(
@@ -207,8 +240,8 @@ class CorrectionModel:
             matrix = self.matrix.copy()
             for i, a in zip(merged, choice, strict=True):
                 matrix[:, i] = self.merged_columns[i][a]
-            x = forward_substitution(
-                matrix, values, self.order, self.nominal_shift, clip=clip
+            x = solve(
+                matrix, values, self.order, self.nominal_shift, solver, clip=clip
             )
             low = x if low is None else np.fmin(low, x)
             high = x if high is None else np.fmax(high, x)
@@ -222,6 +255,7 @@ def build_model(
     correct_overlaps: bool = False,
     resolution: float | None = None,
     mz_calibration: float = 200,
+    purity: Mapping[str, float | Mapping[str, float]] | None = None,
 ) -> CorrectionModel:
     """Return the correction model of a molecule and label set (cached).
 
@@ -229,6 +263,13 @@ def build_model(
     `correct_overlaps` it defaults to `DEFAULT_RESOLUTION`. In plain mode it
     is only needed, and then required, when two labels share a nominal mass:
     it decides whether they are separate peaks (see the module docstring).
+
+    `purity` maps a tracer isotope to the purity of one labelled position:
+    a number (e.g. {'C13': 0.99}; the rest is the lightest isotope) or the
+    full isotope vector of the certificate (e.g. {'S34': {'S34': 0.995,
+    'S32': 0.004, 'S33': 0.001}}). A species then means "these positions
+    come from the tracer", whatever isotope they carry. K is no longer
+    triangular; see `CorrectionModel.apply` for the solvers.
     """
     return _build_model(
         isotopes,
@@ -237,6 +278,7 @@ def build_model(
         bool(correct_overlaps),
         None if resolution is None else float(resolution),
         float(mz_calibration),
+        _normalize_purity(purity, isotopes),
     )
 
 
@@ -248,6 +290,7 @@ def _build_model(
     correct_overlaps: bool,
     resolution: float,
     mz_calibration: float,
+    purity: tuple = (),
 ) -> CorrectionModel:
     duplicates = sorted({s for s in labels if labels.count(s) > 1})
     if duplicates:
@@ -273,12 +316,13 @@ def _build_model(
     matrix = np.zeros((n, n), dtype=np.float64)
     merged_columns = {}
     max_shift = int(shifts.max()) if n else 0
+    purity_map = {tracer: dict(vector) for tracer, vector in purity}
     for i, channel in enumerate(channels):
         pure = np.array(
             [
                 _species_column(
-                    species, i, channels, shifts, max_shift, correct_overlaps,
-                    window, molecule, isotopes,
+                    species, channels, shifts, max_shift, correct_overlaps,
+                    window, molecule, isotopes, purity_map,
                 )
                 for species in channel
             ]
@@ -304,41 +348,149 @@ def _build_model(
 
 
 def _species_column(
-    species, i, channels, shifts, max_shift, correct_overlaps, window, molecule,
-    isotopes,
+    species, channels, shifts, max_shift, correct_overlaps, window, molecule,
+    isotopes, purity,
 ):
-    """Column i of K for one composition of channel i: where that species lands."""
+    """Column of K for one species: the probability of landing in each channel.
+
+    The species' tracer positions are taken (not free) whatever isotope they
+    carry. Each realization of them (see `tracer_realizations`; without
+    purity just the species itself, probability 1) is the starting
+    composition; the free atoms then gain heavy isotopes (`gain_probability`).
+    With impure tracer a realization is lighter than the species, so the
+    species also lands in lighter channels.
+    """
     free = free_atoms(molecule, species)
     column = np.zeros(len(channels), dtype=np.float64)
-    column[i] = gain_probability(free, {}, isotopes)
-    heavier = [j for j in range(len(channels)) if shifts[j] > shifts[i]]
-    if not heavier:
-        return column
+    realizations = tracer_realizations(species, purity, isotopes)
     if correct_overlaps:
-        gains = gain_distribution(free, isotopes, max_shift=max_shift - int(shifts[i]))
-        delta = _mass_delta(species, isotopes)
-        for j in heavier:
-            d = int(shifts[j] - shifts[i])
-            # A gain set counts once, even when it lies within the window of
-            # several compositions of a merged channel.
-            targets = [_mass_delta(c, isotopes) - delta for c in channels[j]]
-            column[j] = sum(
-                prob
-                for mass_delta, prob in gains.get(d, ())
-                if any(abs(mass_delta - t) < window for t in targets)
-            )
-    else:
-        for j in heavier:
-            for composition in channels[j]:
-                gained = {
-                    iso: composition.get(iso, 0) - species.get(iso, 0)
-                    for iso in composition | species
-                }
-                if any(k < 0 for k in gained.values()):
-                    continue  # this composition does not contain the species
-                gained = {iso: k for iso, k in gained.items() if k}
-                column[j] += gain_probability(free, gained, isotopes)
+        lowest = min(_nominal_shift(r, isotopes) for r, _ in realizations)
+        gains = gain_distribution(free, isotopes, max_shift=max_shift - lowest)
+    for realized, p_realized in realizations:
+        base = _nominal_shift(realized, isotopes)
+        for j, channel in enumerate(channels):
+            d = int(shifts[j]) - base
+            if d < 0:
+                continue
+            if correct_overlaps:
+                delta = _mass_delta(realized, isotopes)
+                # A gain set counts once, even when it lies within the window
+                # of several compositions of a merged channel.
+                targets = [_mass_delta(c, isotopes) - delta for c in channel]
+                if d == 0:  # only the empty gain set has nominal shift 0
+                    if any(abs(t) < window for t in targets):
+                        column[j] += p_realized * gain_probability(free, {}, isotopes)
+                    continue
+                column[j] += p_realized * sum(
+                    prob
+                    for mass_delta, prob in gains.get(d, ())
+                    if any(abs(mass_delta - t) < window for t in targets)
+                )
+            else:
+                for composition in channel:
+                    gained = {
+                        iso: composition.get(iso, 0) - realized.get(iso, 0)
+                        for iso in composition | realized
+                    }
+                    if any(k < 0 for k in gained.values()):
+                        continue  # this composition does not contain it
+                    gained = {iso: k for iso, k in gained.items() if k}
+                    column[j] += p_realized * gain_probability(free, gained, isotopes)
     return column
+
+
+def tracer_realizations(
+    species: Composition, purity: Mapping[str, Mapping[str, float]], isotopes
+) -> list[tuple[dict[str, int], float]]:
+    """Heavy compositions the tracer positions of a species actually carry.
+
+    `purity[iso]` gives, for one position labelled with tracer `iso`, the
+    probability of each isotope (e.g. 13C: {'C13': 0.99, 'C12': 0.01}). n
+    positions of one tracer follow the multinomial distribution of that
+    vector. Returns [(composition, probability)]; a tracer without purity
+    entry is pure. Without any entry: [(species, 1.0)].
+    """
+    if not any(iso in purity for iso in species):
+        return [(species, 1.0)]
+    combined: list[tuple[dict[str, int], float]] = [({}, 1.0)]
+    for tracer, n in species.items():
+        options = (
+            _multinomial(n, purity[tracer], isotopes)
+            if tracer in purity
+            else [({tracer: n}, 1.0)]
+        )
+        merged = []
+        for comp1, p1 in combined:
+            for comp2, p2 in options:
+                comp = dict(comp1)
+                for iso, k in comp2.items():
+                    comp[iso] = comp.get(iso, 0) + k
+                merged.append((comp, p1 * p2))
+        combined = merged
+    return [(c, p) for c, p in combined if p > 0]
+
+
+def _multinomial(n, vector, isotopes):
+    """Outcomes of n positions with isotope probabilities `vector` (heavy only)."""
+    items = list(vector.items())
+    outcomes = []
+
+    def walk(index, remaining, counts, prob):
+        if index == len(items) - 1:
+            iso, f = items[index]
+            counts = {**counts, iso: remaining}
+            prob *= f**remaining
+            if prob > 0:
+                heavy = {
+                    i: k
+                    for i, k in counts.items()
+                    if k and i != isotopes.lightest[element_of(i)]
+                }
+                outcomes.append((heavy, prob))
+            return
+        iso, f = items[index]
+        for k in range(remaining + 1):
+            walk(
+                index + 1,
+                remaining - k,
+                {**counts, iso: k},
+                prob * comb(remaining, k) * f**k,
+            )
+
+    walk(0, n, {}, 1.0)
+    return outcomes
+
+
+def _normalize_purity(purity, isotopes) -> tuple:
+    """Hashable, checked form of `purity`: ((tracer, ((isotope, p), ...)), ...)."""
+    if not purity:
+        return ()
+    normalized = []
+    for tracer, value in sorted(purity.items()):
+        if tracer not in isotopes.mass:
+            raise ValueError(f"Purity: isotope {tracer} not in isotopes file")
+        element = element_of(tracer)
+        light = isotopes.lightest[element]
+        if tracer == light:
+            raise ValueError(f"Purity: {tracer} is the lightest isotope of {element}")
+        if isinstance(value, Mapping):
+            vector = {iso: float(p) for iso, p in value.items()}
+        else:
+            p = float(value)
+            vector = {tracer: p, light: 1.0 - p}
+        for iso, p in vector.items():
+            if iso not in isotopes.mass or element_of(iso) != element:
+                raise ValueError(f"Purity of {tracer}: {iso} is not an isotope of {element}")
+            if not 0.0 <= p <= 1.0:
+                raise ValueError(f"Purity of {tracer}: {iso} = {p} not in [0, 1]")
+        if tracer not in vector or vector[tracer] <= 0:
+            raise ValueError(f"Purity of {tracer} must give {tracer} a probability > 0")
+        if abs(sum(vector.values()) - 1.0) > 1e-6:
+            raise ValueError(
+                f"Purity of {tracer}: probabilities sum to {sum(vector.values())}, not 1"
+            )
+        normalized.append((tracer, tuple(sorted(vector.items()))))
+    return tuple(normalized)
 
 
 def _refuse_unresolved(labels, channels, shifts, window, resolution, isotopes):

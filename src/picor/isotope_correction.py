@@ -43,6 +43,8 @@ def calc_isotopologue_correction(
     *,
     correct_overlaps=None,
     clip=True,
+    solver=None,
+    purity=None,
 ):
     """Calculate isotopologue correction factor for molecule.
 
@@ -100,6 +102,16 @@ def calc_isotopologue_correction(
     clip : bool, optional
         Set a channel to 0 when a subtraction makes it negative (default, as
         PICor 1.2.1). False returns the exact solution, negatives included.
+    solver : str, optional
+        'substitution' (PICor 1.2.1, needs no tracer purity), 'exact'
+        (numpy.linalg.solve) or 'nnls' (non-negative least squares). Default:
+        'substitution' without purity; with purity 'nnls', or 'exact' if
+        `clip` is False. See `picor.solve`.
+    purity : dict, optional
+        Tracer purity per labelled position, e.g. {'C13': 0.99} or
+        {'S34': {'S34': 0.995, 'S32': 0.004, 'S33': 0.001}}. The corrected
+        values are then the amounts of molecules whose labelled positions come
+        from the tracer, whatever isotope these carry.
 
     Returns
     -------
@@ -129,6 +141,7 @@ def calc_isotopologue_correction(
         correct_overlaps=_overlap_option(correct_overlaps, resolution_correction),
         resolution=resolution,
         mz_calibration=mz_calibration,
+        purity=purity,
     )
     for label1, label2 in model.direct_overlaps:
         warning = f"Direct overlap of Label: {label1} and Label: {label2}"
@@ -139,11 +152,11 @@ def calc_isotopologue_correction(
     data = raw_data.fillna(0)
     columns = list(model.labels)
     values = data[columns].to_numpy(dtype="float64")
-    corrected = model.apply(values, clip=clip)
+    corrected = model.apply(values, clip=clip, solver=solver)
     for k, column in enumerate(columns):
         data[column] = corrected[:, k]
     if model.merged_columns:
-        low, high = model.apply_bounds(values, clip=clip)
+        low, high = model.apply_bounds(values, clip=clip, solver=solver)
         for k in model.split_dependent:
             data[f"{columns[k]} (lower)"] = low[:, k]
             data[f"{columns[k]} (upper)"] = high[:, k]

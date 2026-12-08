@@ -103,6 +103,16 @@ Spaces and underscores are allowed but not necessary in the label definition.
 
 In case you want to add additional information you can a prefix separated by a colon (':'), e.g. "NAD:2C13". The prefix will be ignored. 
 
+### Tracer purity and solvers
+
+Give the purity of the tracer with `purity`, e.g. `{"C13": 0.99}` (the rest of each labelled position is the lightest isotope) or the full vector of the certificate, e.g. `{"S34": {"S34": 0.995, "S32": 0.004, "S33": 0.001}}`; on the command line `--purity C13=0.99`.
+With purity, a species with impure tracer also appears in lighter channels, and the corrected values are the amounts of molecules whose labelled positions come from the tracer.
+
+The correction then needs a general solver (`solver`, CLI `--solver`):
+`substitution` is the original light-to-heavy subtraction (default without purity; with `clip` negative channels are set to 0 on the way),
+`exact` solves the system exactly (negative values possible),
+`nnls` gives the best non-negative fit (default with purity).
+
 ### Labels of the same nominal mass (several tracers)
 
 With more than one tracer, two labels can have the same nominal mass, e.g. '2C13' and '1S34' (10.9 mDa apart) or '1C13' and '1N15' (6.3 mDa).

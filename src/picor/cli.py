@@ -10,6 +10,8 @@ Usage:
                         [--molecules-file MFILE]
                         [--resolution RES]
                         [--mz-calibration MZ]
+                        [--purity ISO=P]...
+                        [--solver SOLVER]
                         [-v | -vv]
     picor FILE MOLECULE --res-correction
                         [--mz-calibration MZ]
@@ -19,6 +21,8 @@ Usage:
                         [-x EXCOL]...
                         [--resolution RES]
                         [--molecules-file MFILE]
+                        [--purity ISO=P]...
+                        [--solver SOLVER]
                         [-v | -vv]
     picor (-h | --help)
     picor --version
@@ -34,6 +38,10 @@ Options:
                             (default 60000 with -r; without -r needed when
                             two labels have the same nominal mass)
   --mz-calibration MZ       Mass-charge of calibration point [default: 200]
+  --purity ISO=P            Tracer purity per labelled position, e.g. C13=0.99;
+                            can be used multiple times (rest = lightest isotope)
+  --solver SOLVER           substitution, exact or nnls (default: substitution
+                            without purity, nnls with purity)
   -s --subset COL           Column for calculation; can be used multiple times
   -x --exclude-col EXCOL    Column to ignore; can be used multiple times
   --molecules-file MFILE    Path to tab-separated molecules file
@@ -94,10 +102,23 @@ def cli(arguments):
         isotopes_file=arguments["--isotopes-file"],
         molecules_file=arguments["--molecules-file"],
         logging_level=logging_level,
+        solver=arguments["--solver"],
+        purity=_parse_purity(arguments["--purity"]),
     )
     if outfile:
         corr_data.to_csv(outfile)
     print(corr_data)
+
+
+def _parse_purity(items):
+    """['C13=0.99', ...] -> {'C13': 0.99, ...}; None when empty."""
+    purity = {}
+    for item in items or ():
+        isotope, sep, value = item.partition("=")
+        if not sep:
+            raise ValueError(f"--purity {item!r}: use ISOTOPE=PURITY, e.g. C13=0.99")
+        purity[isotope.strip()] = float(value)
+    return purity or None
 
 
 def main():

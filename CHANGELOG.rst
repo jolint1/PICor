@@ -16,6 +16,13 @@ Unreleased
   sum is corrected, '(lower)'/'(upper)' columns give its range over all splits.
 - ``resolution`` defaults to ``None`` (60000 with overlap correction, as before);
   the CLI accepts ``--resolution`` and ``--mz-calibration`` without ``-r``.
+- Tracer purity (``purity``, CLI ``--purity C13=0.99``): a number per tracer or
+  the full isotope vector of the certificate. Corrected values are then the
+  amounts of molecules whose labelled positions come from the tracer.
+- Solvers (``solver``, CLI ``--solver``): ``substitution`` (1.2.1, default
+  without purity), ``exact`` (numpy.linalg.solve) and ``nnls`` (non-negative
+  least squares, default with purity). Without purity all results are
+  bit-identical to before.
 
 Version 1.2.1
 =============
