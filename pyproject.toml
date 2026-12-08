@@ -1,7 +1,49 @@
 [build-system]
-requires = ["setuptools>=46.1.0", "setuptools_scm[toml]>=6.2", "wheel"]
+requires = ["setuptools>=77", "setuptools_scm[toml]>=8"]
 build-backend = "setuptools.build_meta"
 
+[project]
+name = "PICor"
+description = "Isotope correction for MS data"
+readme = "README.md"
+authors = [{ name = "Jørn Dietze", email = "jorn.dietze@uit.no" }]
+license-files = ["LICENSE.txt"]
+requires-python = ">=3.10"
+dependencies = ["numpy", "pandas", "scipy", "docopt", "openpyxl"]
+dynamic = ["version"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-cov", "ruff"]
+
+[project.scripts]
+picor = "picor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/MolecularBioinformatics/PICor"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+picor = ["*.csv"]
+
 [tool.setuptools_scm]
-write_to = "src/picor/_version.py"
+version_file = "src/picor/_version.py"
 version_scheme = "no-guess-dev"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY"]

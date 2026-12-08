@@ -82,7 +82,7 @@ def cli(arguments):
         arguments["MOLECULE"],
         subset=arguments["--subset"],
         exclude_col=arguments["--exclude-col"],
-        resolution_correction=arguments["--res-correction"],
+        correct_overlaps=arguments["--res-correction"],
         mz_calibration=float(arguments["--mz-calibration"]),
         resolution=float(arguments["--resolution"]),
         isotopes_file=arguments["--isotopes-file"],

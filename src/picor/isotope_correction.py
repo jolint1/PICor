@@ -2,13 +2,23 @@
 
 Functions:
     calc_isotopologue_correction: Correct DataFrame with measurements.
+
+`calc_isotopologue_correction` runs the correction of `picor.model` (one
+probability formula for every entry of K, see there) and `picor.solve`.
+`correct_data` and `calc_transition_prob` are the original PICor 1.2.1
+implementation, kept unchanged as the reference `picor.legacy` is tested
+against; both go once the new code has replaced them everywhere.
 """
 import logging
 import os
+import warnings
 from pathlib import Path
 
 import picor.isotope_probabilities as ip
 import picor.resolution_correction as rc
+from picor.formula import resolve_molecule
+from picor.isotopes import load_isotopes
+from picor.model import build_model
 
 __author__ = "Jørn Dietze"
 __copyright__ = "Jørn Dietze"
@@ -25,17 +35,21 @@ def calc_isotopologue_correction(
     molecule_charge=None,
     subset=False,
     exclude_col=False,
-    resolution_correction=False,
+    resolution_correction=None,
     mz_calibration=200,
     resolution=60000,
     isotopes_file=None,
     logging_level="WARNING",
+    *,
+    correct_overlaps=None,
+    clip=True,
 ):
     """Calculate isotopologue correction factor for molecule.
 
     Takes pandas DataFrame and calculates isotopologue correction
     for molecule in molecules file, returns DataFrame with corrected values.
-    Only C13 and N15 is supported as column labels right now e.g. 5C13
+    Column names are labels such as 'No label', '5C13' or '4C13 6H02 3N15';
+    any heavy isotope of the isotopes file can be used.
 
     Parameters
     ----------
@@ -57,8 +71,7 @@ def calc_isotopologue_correction(
     exclude_col : list of str, optional
         Columns to ignore in calculation
     resolution_correction : bool, optional
-        Run additonal correction for isotopologues overlaping
-        due to low resolution. For example H02 and C13
+        Deprecated name of `correct_overlaps`.
     mz_calibration : float, optional
         mass-charge ratio of calibration point
     resolution : float, optional
@@ -70,6 +83,14 @@ def calc_isotopologue_correction(
         Logging is output to stderr
         Possible levels: "DEBUG", "INFO", "WARNING", "CRITICAL"
         Default level: "WARNING"
+    correct_overlaps : bool, optional
+        Also subtract isotopologues that are measured in a channel because
+        they are too close in mass to be resolved, e.g. 2H02 in the 1C13 13C
+        channel at low resolution (Orbitrap resolution model, see
+        `resolution` and `mz_calibration`).
+    clip : bool, optional
+        Set a channel to 0 when a subtraction makes it negative (default, as
+        PICor 1.2.1). False returns the exact solution, negatives included.
 
     Returns
     -------
@@ -83,22 +104,65 @@ def calc_isotopologue_correction(
     if not molecules_file:
         molecules_file = dir_path / "metabolites.csv"
     if not subset:
-        subset = raw_data.columns
+        subset = list(raw_data.columns)
         if exclude_col:
-            subset = list(set(subset) - set(exclude_col))
+            excluded = set(exclude_col)
+            subset = [column for column in subset if column not in excluded]
 
-    molecule_info = ip.MoleculeInfo.get_molecule_info(
-        molecule_name, molecules_file, molecule_formula, molecule_charge, isotopes_file
+    isotopes = load_isotopes(isotopes_file)
+    molecule = resolve_molecule(
+        isotopes, molecule_name, molecules_file, molecule_formula, molecule_charge
     )
-    subset = ip.LabelTuple(subset, molecule_info)
-    res_corr_info = rc.ResolutionCorrectionInfo(
-        resolution_correction, resolution, mz_calibration, molecule_info
+    model = build_model(
+        isotopes,
+        molecule,
+        list(subset),
+        correct_overlaps=_overlap_option(correct_overlaps, resolution_correction),
+        resolution=resolution,
+        mz_calibration=mz_calibration,
     )
-    if res_corr_info.do_correction:
-        rc.warn_direct_overlap(subset, res_corr_info)
-    clean_data = raw_data.fillna(0)
-    data = correct_data(clean_data, subset, res_corr_info)
+    for label1, label2 in model.direct_overlaps:
+        warning = f"Direct overlap of Label: {label1} and Label: {label2}"
+        warnings.warn(warning, stacklevel=2)
+        _logger.warning(warning)
+    _log_model(model)
+
+    data = raw_data.fillna(0)
+    columns = list(model.labels)
+    corrected = model.apply(data[columns].to_numpy(dtype="float64"), clip=clip)
+    for k, column in enumerate(columns):
+        data[column] = corrected[:, k]
     return data
+
+
+def _overlap_option(correct_overlaps, resolution_correction):
+    """Value of `correct_overlaps`, accepting the old name with a warning."""
+    if resolution_correction is None:
+        return bool(correct_overlaps)
+    if correct_overlaps is not None:
+        raise TypeError("Give correct_overlaps only, not also resolution_correction")
+    warnings.warn(
+        "resolution_correction is deprecated, use correct_overlaps",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    return bool(resolution_correction)
+
+
+def _log_model(model):
+    """Log correction factors and spill-over probabilities as PICor 1.2.1 did."""
+    if not _logger.isEnabledFor(logging.INFO):
+        return
+    for position, i in enumerate(model.order):
+        label1 = model.labels[i]
+        _logger.info(f"Correction factor {label1}: {model.correction_factor[i]}")
+        for j in model.order[position + 1 :]:
+            if model.nominal_shift[j] <= model.nominal_shift[i]:
+                continue
+            _logger.info(
+                f"Transition prob {label1} -> {model.labels[j]}: "
+                f"{model.matrix[j, i]}"
+            )
 
 
 def correct_data(uncorrected_data, subset, res_corr_info):
