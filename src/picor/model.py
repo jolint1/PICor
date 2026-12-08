@@ -33,13 +33,29 @@ mass and `picor.solve` can solve it from light to heavy.
 PICor 1.2.1 (`picor.legacy`) computed the diagonal and the off-diagonal
 entries with two different functions and left the factor for the elements
 outside the label difference out of the second (finding C1, fixed in 1.2.2).
+
+Labels of the same nominal mass
+-------------------------------
+Two labels of the same nominal mass (e.g. 2C13 and 1S34) are only two
+channels if the instrument resolves them. If their exact masses lie closer
+than the resolvable mass difference, they are one peak, and correcting them as
+two species gives meaningless values (the same intensity counted twice, or an
+arbitrary split). `build_model` refuses such label sets. It needs a resolution
+for the check, also in plain mode.
+
+A merged channel 'A|B' is one column holding the single peak of compositions
+A and B. Its species is the sum of both; how that sum splits is unknown. The
+correction uses equal weights for the merged species' own probabilities;
+`CorrectionModel.apply_bounds` gives the range over every possible split (the
+extremes are at the pure alternatives, see there).
 """
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from math import comb
 
@@ -54,6 +70,9 @@ from picor.solve import forward_substitution
 _logger = logging.getLogger(__name__)
 
 Composition = Mapping[str, int]  # heavy isotope -> count
+
+# Resolution used with `correct_overlaps` when none is given (PICor 1.2.1 default).
+DEFAULT_RESOLUTION = 60000.0
 
 
 # --- The science: two functions ------------------------------------------------
@@ -115,8 +134,13 @@ class CorrectionModel:
     correct_overlaps : bool
         Whether channels collect all compositions within the mass window.
     direct_overlaps : tuple of (str, str)
-        Label pairs closer than the resolvable mass difference (only filled
-        with `correct_overlaps`).
+        Label pairs of different nominal mass closer than the resolvable mass
+        difference (only filled with `correct_overlaps`; pairs of the same
+        nominal mass are refused instead).
+    merged_columns : dict of int -> numpy.ndarray
+        For each merged channel 'A|B|...' (index into `labels`): the column of
+        K for each alternative on its own, shape (alternatives, labels).
+        `matrix` holds their mean (equal weights).
     """
 
     labels: tuple[str, ...]
@@ -125,11 +149,32 @@ class CorrectionModel:
     matrix: np.ndarray
     correct_overlaps: bool
     direct_overlaps: tuple[tuple[str, str], ...]
+    merged_columns: Mapping[int, np.ndarray] = field(default_factory=dict)
 
     @property
     def correction_factor(self) -> np.ndarray:
         """1 / K[i, i]: 1 / P(all free atoms of species i are light)."""
         return 1 / np.diag(self.matrix)
+
+    @property
+    def split_dependent(self) -> tuple[int, ...]:
+        """Channels whose corrected value depends on how merged peaks split.
+
+        A merged channel itself, and every heavier channel that receives
+        spill-over from a channel already in the set.
+        """
+        dependent: set[int] = set(self.merged_columns)
+        for j in self.order:
+            if j in dependent:
+                continue
+            for i in dependent:
+                if self.nominal_shift[i] >= self.nominal_shift[j]:
+                    continue
+                columns = self.merged_columns.get(i, self.matrix[np.newaxis, :, i])
+                if np.any(columns[:, j] != 0):
+                    dependent.add(j)
+                    break
+        return tuple(k for k in range(len(self.labels)) if k in dependent)
 
     def apply(self, values: np.ndarray, clip: bool = True) -> np.ndarray:
         """Correct measured values (samples x labels, in `labels` order).
@@ -141,22 +186,56 @@ class CorrectionModel:
             self.matrix, values, self.order, self.nominal_shift, clip=clip
         )
 
+    def apply_bounds(
+        self, values: np.ndarray, clip: bool = True
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Lowest and highest corrected values over every split of merged peaks.
+
+        A split only changes the K column of its merged species, linearly in
+        the weights. The solution of y = K x is then a ratio of two linear
+        functions of each weight, which is monotonic, so the extremes are at
+        the pure alternatives; all their combinations are tried. Exact with
+        `clip=False`; with clipping they are the extremes of the clipped
+        solutions of those combinations. Without merged channels both equal
+        `apply`.
+        """
+        merged = list(self.merged_columns)
+        low = high = None
+        for choice in itertools.product(
+            *(range(len(self.merged_columns[i])) for i in merged)
+        ):
+            matrix = self.matrix.copy()
+            for i, a in zip(merged, choice, strict=True):
+                matrix[:, i] = self.merged_columns[i][a]
+            x = forward_substitution(
+                matrix, values, self.order, self.nominal_shift, clip=clip
+            )
+            low = x if low is None else np.fmin(low, x)
+            high = x if high is None else np.fmax(high, x)
+        return low, high
+
 
 def build_model(
     isotopes: IsotopeTable,
     molecule: Molecule,
     labels: Sequence[str],
     correct_overlaps: bool = False,
-    resolution: float = 60000,
+    resolution: float | None = None,
     mz_calibration: float = 200,
 ) -> CorrectionModel:
-    """Return the correction model of a molecule and label set (cached)."""
+    """Return the correction model of a molecule and label set (cached).
+
+    `resolution` is the resolution at `mz_calibration`. With
+    `correct_overlaps` it defaults to `DEFAULT_RESOLUTION`. In plain mode it
+    is only needed, and then required, when two labels share a nominal mass:
+    it decides whether they are separate peaks (see the module docstring).
+    """
     return _build_model(
         isotopes,
         molecule,
         tuple(labels),
         bool(correct_overlaps),
-        float(resolution),
+        None if resolution is None else float(resolution),
         float(mz_calibration),
     )
 
@@ -173,26 +252,44 @@ def _build_model(
     duplicates = sorted({s for s in labels if labels.count(s) > 1})
     if duplicates:
         raise ValueError(f"Labels listed more than once: {duplicates}")
-    species = [_species(s, molecule, isotopes) for s in labels]
+    # One channel per label; a channel holds one composition, or several ('A|B').
+    channels = [_channel(s, molecule, isotopes) for s in labels]
     shifts = np.array(
-        [sum(n * isotopes.shift[iso] for iso, n in sp.items()) for sp in species],
-        dtype=np.int64,
+        [_nominal_shift(ch[0], isotopes) for ch in channels], dtype=np.int64
     )
     order = tuple(sorted(range(len(labels)), key=lambda k: shifts[k]))
-    free = [free_atoms(molecule, sp) for sp in species]
 
-    matrix = np.zeros((len(labels), len(labels)), dtype=np.float64)
-    for i in range(len(labels)):
-        matrix[i, i] = gain_probability(free[i], {}, isotopes)
-    if correct_overlaps:
+    if correct_overlaps and resolution is None:
+        resolution = DEFAULT_RESOLUTION
+    same_nominal = len(set(shifts.tolist())) < len(labels)
+    window = None
+    if resolution is not None and (correct_overlaps or same_nominal):
         window = min_mass_difference(
             _mass(molecule, {}, isotopes), molecule.charge, resolution, mz_calibration
         )
-        _fill_overlaps(matrix, species, free, shifts, window, isotopes)
-        overlaps = _direct_overlaps(labels, species, molecule, window, isotopes)
-    else:
-        _fill_plain(matrix, species, free, shifts, isotopes)
-        overlaps = ()
+    _refuse_unresolved(labels, channels, shifts, window, resolution, isotopes)
+
+    n = len(labels)
+    matrix = np.zeros((n, n), dtype=np.float64)
+    merged_columns = {}
+    max_shift = int(shifts.max()) if n else 0
+    for i, channel in enumerate(channels):
+        pure = np.array(
+            [
+                _species_column(
+                    species, i, channels, shifts, max_shift, correct_overlaps,
+                    window, molecule, isotopes,
+                )
+                for species in channel
+            ]
+        )
+        matrix[:, i] = pure.mean(axis=0)
+        if len(channel) > 1:
+            merged_columns[i] = pure
+
+    overlaps = ()
+    if correct_overlaps:
+        overlaps = _direct_overlaps(labels, channels, molecule, window, isotopes)
     model = CorrectionModel(
         labels=labels,
         order=order,
@@ -200,51 +297,114 @@ def _build_model(
         matrix=matrix,
         correct_overlaps=correct_overlaps,
         direct_overlaps=overlaps,
+        merged_columns=merged_columns,
     )
     _logger.debug("Built correction model for %s, labels %s", molecule, labels)
     return model
 
 
-def _fill_plain(matrix, species, free, shifts, isotopes):
-    for i, s in enumerate(species):
-        for j, channel in enumerate(species):
-            if shifts[j] <= shifts[i]:
-                continue
-            gained = {iso: channel.get(iso, 0) - s.get(iso, 0) for iso in channel | s}
-            if any(n < 0 for n in gained.values()):
-                continue  # channel j does not contain species i
-            gained = {iso: n for iso, n in gained.items() if n}
-            matrix[j, i] = gain_probability(free[i], gained, isotopes)
-
-
-def _fill_overlaps(matrix, species, free, shifts, window, isotopes):
-    delta = [_mass_delta(sp, isotopes) for sp in species]
-    max_shift = int(shifts.max()) if len(shifts) else 0
-    for i in range(len(species)):
-        heavier = [j for j in range(len(species)) if shifts[j] > shifts[i]]
-        if not heavier:
-            continue
-        gains = gain_distribution(
-            free[i], isotopes, max_shift=max_shift - int(shifts[i])
-        )
+def _species_column(
+    species, i, channels, shifts, max_shift, correct_overlaps, window, molecule,
+    isotopes,
+):
+    """Column i of K for one composition of channel i: where that species lands."""
+    free = free_atoms(molecule, species)
+    column = np.zeros(len(channels), dtype=np.float64)
+    column[i] = gain_probability(free, {}, isotopes)
+    heavier = [j for j in range(len(channels)) if shifts[j] > shifts[i]]
+    if not heavier:
+        return column
+    if correct_overlaps:
+        gains = gain_distribution(free, isotopes, max_shift=max_shift - int(shifts[i]))
+        delta = _mass_delta(species, isotopes)
         for j in heavier:
             d = int(shifts[j] - shifts[i])
-            target = delta[j] - delta[i]
-            matrix[j, i] = sum(
+            # A gain set counts once, even when it lies within the window of
+            # several compositions of a merged channel.
+            targets = [_mass_delta(c, isotopes) - delta for c in channels[j]]
+            column[j] = sum(
                 prob
                 for mass_delta, prob in gains.get(d, ())
-                if abs(mass_delta - target) < window
+                if any(abs(mass_delta - t) < window for t in targets)
+            )
+    else:
+        for j in heavier:
+            for composition in channels[j]:
+                gained = {
+                    iso: composition.get(iso, 0) - species.get(iso, 0)
+                    for iso in composition | species
+                }
+                if any(k < 0 for k in gained.values()):
+                    continue  # this composition does not contain the species
+                gained = {iso: k for iso, k in gained.items() if k}
+                column[j] += gain_probability(free, gained, isotopes)
+    return column
+
+
+def _refuse_unresolved(labels, channels, shifts, window, resolution, isotopes):
+    """Raise ValueError for two channels of one nominal mass that are one peak."""
+    for a, b in itertools.combinations(range(len(labels)), 2):
+        if shifts[a] != shifts[b]:
+            continue
+        dm = min(
+            abs(_mass_delta(x, isotopes) - _mass_delta(y, isotopes))
+            for x in channels[a]
+            for y in channels[b]
+        )
+        if any(x == y for x in channels[a] for y in channels[b]):
+            raise ValueError(
+                f"Labels {labels[a]!r} and {labels[b]!r} have the same composition"
+            )
+        merge = f"'{labels[a]}|{labels[b]}'"
+        if window is None:
+            raise ValueError(
+                f"Labels {labels[a]!r} and {labels[b]!r} have the same nominal mass "
+                f"and differ by {dm * 1000:.1f} mDa. Give the resolution of the "
+                "measurement (resolution and mz_calibration; on the command line "
+                "--resolution and --mz-calibration) so PICor can check that they "
+                f"are separate peaks, or measure them as one column {merge}."
+            )
+        if dm < window:
+            needed = resolution * window / dm if dm > 0 else float("inf")
+            raise ValueError(
+                f"Labels {labels[a]!r} and {labels[b]!r} have the same nominal mass "
+                f"and differ by {dm * 1000:.1f} mDa, but at resolution "
+                f"{resolution:,.0f} peaks of this molecule need "
+                f"{window * 1000:.1f} mDa to be resolved: they are one peak and "
+                "cannot be corrected as two species. Resolving them needs a "
+                f"resolution above {needed:,.0f} (or a higher charge state). "
+                "Otherwise drop a label that cannot occur, or give the peak as "
+                f"one column {merge} to correct the sum."
             )
 
 
-def _direct_overlaps(labels, species, molecule, window, isotopes):
-    masses = [_mass(molecule, sp, isotopes) for sp in species]
+def _direct_overlaps(labels, channels, molecule, window, isotopes):
+    masses = [[_mass(molecule, c, isotopes) for c in ch] for ch in channels]
     return tuple(
         (labels[a], labels[b])
         for a in range(len(labels))
         for b in range(a + 1, len(labels))
-        if abs(masses[a] - masses[b]) < window
+        if min(abs(x - y) for x in masses[a] for y in masses[b]) < window
     )
+
+
+def _channel(
+    label: str, molecule: Molecule, isotopes: IsotopeTable
+) -> tuple[dict[str, int], ...]:
+    """Compositions measured in one column: one, or several for 'A|B|...'."""
+    channel = tuple(_species(part, molecule, isotopes) for part in label.split("|"))
+    if len(channel) > 1:
+        if len({_nominal_shift(c, isotopes) for c in channel}) > 1:
+            raise ValueError(
+                f"Merged label {label!r}: all parts must have the same nominal mass"
+            )
+        if len({tuple(sorted(c.items())) for c in channel}) < len(channel):
+            raise ValueError(f"Merged label {label!r}: a composition is listed twice")
+    return channel
+
+
+def _nominal_shift(species: Composition, isotopes: IsotopeTable) -> int:
+    return sum(n * isotopes.shift[iso] for iso, n in species.items())
 
 
 def _species(label: str, molecule: Molecule, isotopes: IsotopeTable) -> dict[str, int]:

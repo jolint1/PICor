@@ -8,6 +8,8 @@ Usage:
                         [-x EXCOL]...
                         [--isotopes-file IFILE]
                         [--molecules-file MFILE]
+                        [--resolution RES]
+                        [--mz-calibration MZ]
                         [-v | -vv]
     picor FILE MOLECULE --res-correction
                         [--mz-calibration MZ]
@@ -28,7 +30,9 @@ Arguments:
 Options:
   -o --output OUTFILE       Output file path (csv format)
   -r --res-correction       Perform resolution correction
-  --resolution RES          Resolution of measurement [default: 60000]
+  --resolution RES          Resolution of measurement at the calibration m/z
+                            (default 60000 with -r; without -r needed when
+                            two labels have the same nominal mass)
   --mz-calibration MZ       Mass-charge of calibration point [default: 200]
   -s --subset COL           Column for calculation; can be used multiple times
   -x --exclude-col EXCOL    Column to ignore; can be used multiple times
@@ -84,7 +88,9 @@ def cli(arguments):
         exclude_col=arguments["--exclude-col"],
         correct_overlaps=arguments["--res-correction"],
         mz_calibration=float(arguments["--mz-calibration"]),
-        resolution=float(arguments["--resolution"]),
+        resolution=(
+            float(arguments["--resolution"]) if arguments["--resolution"] else None
+        ),
         isotopes_file=arguments["--isotopes-file"],
         molecules_file=arguments["--molecules-file"],
         logging_level=logging_level,

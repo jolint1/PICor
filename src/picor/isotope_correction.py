@@ -37,7 +37,7 @@ def calc_isotopologue_correction(
     exclude_col=False,
     resolution_correction=None,
     mz_calibration=200,
-    resolution=60000,
+    resolution=None,
     isotopes_file=None,
     logging_level="WARNING",
     *,
@@ -50,6 +50,13 @@ def calc_isotopologue_correction(
     for molecule in molecules file, returns DataFrame with corrected values.
     Column names are labels such as 'No label', '5C13' or '4C13 6H02 3N15';
     any heavy isotope of the isotopes file can be used.
+
+    Labels of the same nominal mass (e.g. '2C13' and '1S34') must be resolved
+    at the given resolution, otherwise a ValueError is raised: one peak cannot
+    be corrected as two species. A column named 'A|B' holds such a peak once;
+    its corrected value is the sum of A and B, and columns '<label> (lower)'
+    and '<label> (upper)' give its range over every possible split (also for
+    heavier columns that depend on the split).
 
     Parameters
     ----------
@@ -75,7 +82,9 @@ def calc_isotopologue_correction(
     mz_calibration : float, optional
         mass-charge ratio of calibration point
     resolution : float, optional
-        Resolution at calibration mz
+        Resolution at `mz_calibration`. Default 60000 with `correct_overlaps`;
+        in plain mode required when two labels share a nominal mass, to check
+        that they are resolved.
     isotopes_file : Path or str, optional
         tab-separated file with element, mass, abundance and isotope as rows
         e.g. H 1.008 0.99 H01
@@ -129,9 +138,20 @@ def calc_isotopologue_correction(
 
     data = raw_data.fillna(0)
     columns = list(model.labels)
-    corrected = model.apply(data[columns].to_numpy(dtype="float64"), clip=clip)
+    values = data[columns].to_numpy(dtype="float64")
+    corrected = model.apply(values, clip=clip)
     for k, column in enumerate(columns):
         data[column] = corrected[:, k]
+    if model.merged_columns:
+        low, high = model.apply_bounds(values, clip=clip)
+        for k in model.split_dependent:
+            data[f"{columns[k]} (lower)"] = low[:, k]
+            data[f"{columns[k]} (upper)"] = high[:, k]
+        _logger.info(
+            "Merged channels %s: sums corrected with equal weights; range over "
+            "all splits in the '(lower)' and '(upper)' columns",
+            [columns[i] for i in model.merged_columns],
+        )
     return data
 
 

@@ -2,6 +2,21 @@
 Changelog
 =========
 
+Unreleased
+==========
+
+- **Behaviour change:** labels of the same nominal mass (e.g. '2C13' and
+  '1S34') that are not resolved at the given resolution now raise a
+  ValueError, in plain mode too. 1.2.1 corrected them as two species (plain
+  mode: without any check; resolution mode: with a warning), which counts the
+  same peak twice. In plain mode such label sets need ``resolution``.
+- Labels of identical composition written differently ('1C13 1N15' and
+  '1N15 1C13') are refused.
+- Merged channels 'A|B': one column for a peak of several compositions; the
+  sum is corrected, '(lower)'/'(upper)' columns give its range over all splits.
+- ``resolution`` defaults to ``None`` (60000 with overlap correction, as before);
+  the CLI accepts ``--resolution`` and ``--mz-calibration`` without ``-r``.
+
 Version 1.2.1
 =============
 

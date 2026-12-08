@@ -125,13 +125,16 @@ class TestIsotopologueCorrection(unittest.TestCase):
         )
         pd.testing.assert_frame_equal(res_wo_cor, res_w_cor, rtol=1e-4)
 
-    def test_resolution_warning(self):
-        """Warn when overlapping isotopologues."""
+    def test_resolution_direct_overlap_refused(self):
+        """Refuse unresolved labels of one nominal mass (1C13 / 1H02 at 60k).
+
+        PICor 1.2.1 only warned here and returned the double-counted values.
+        """
         data = pd.read_csv(Path("tests/test_dataset.csv"), index_col=0)
         data.drop(columns=["dummy column int", "dummy column str"], inplace=True)
         data.rename(columns={"4C13 6H02 3N15": "1H02"}, inplace=True)
         molecule_name = "Test1"
-        with self.assertWarns(UserWarning):
+        with self.assertRaisesRegex(ValueError, "same nominal mass"):
             ic.calc_isotopologue_correction(
                 data,
                 molecule_name,

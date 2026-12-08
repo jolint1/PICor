@@ -43,7 +43,10 @@ def test_plain_recovers_mixture(case):
     molecule = _molecule(FORMULAS[name])
     truth = np.array([mixture.get(lab, 0.0) for lab in labels])
     measured = _measured(molecule, labels, mixture)
-    model = build_model(ISO, molecule, labels)
+    # The forward model is fully resolved fine structure; the 13C/15N and
+    # 13C/2H grids contain labels of equal nominal mass, which plain mode only
+    # accepts with a resolution that separates them.
+    model = build_model(ISO, molecule, labels, resolution=1e9)
     for clip in (True, False):
         got = model.apply(measured[np.newaxis, :], clip=clip)[0]
         np.testing.assert_allclose(got, truth, rtol=RTOL, atol=RTOL)
@@ -54,7 +57,7 @@ def test_ultra_high_resolution_equals_plain(case):
     """Nothing overlaps at R = 1e9, so overlap correction must equal plain mode."""
     name, labels, _ = CASES[case]
     molecule = _molecule(FORMULAS[name])
-    plain = build_model(ISO, molecule, labels).matrix
+    plain = build_model(ISO, molecule, labels, resolution=1e9).matrix
     resolved = build_model(ISO, molecule, labels, True, resolution=1e9).matrix
     np.testing.assert_allclose(resolved, plain, rtol=1e-12, atol=0)
 

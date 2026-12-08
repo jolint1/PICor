@@ -103,5 +103,15 @@ Spaces and underscores are allowed but not necessary in the label definition.
 
 In case you want to add additional information you can a prefix separated by a colon (':'), e.g. "NAD:2C13". The prefix will be ignored. 
 
+### Labels of the same nominal mass (several tracers)
+
+With more than one tracer, two labels can have the same nominal mass, e.g. '2C13' and '1S34' (10.9 mDa apart) or '1C13' and '1N15' (6.3 mDa).
+They are two channels only if the instrument resolves them.
+PICor checks this with `resolution` (at `mz_calibration`, Orbitrap model) and raises an error when they are one peak: one peak cannot be corrected as two species.
+In plain mode `resolution` is then required.
+
+If they cannot be resolved, either drop a label that cannot occur in your experiment, or give the peak once as a merged column, e.g. '2C13|1S34'.
+PICor corrects the sum of both species and adds the columns '2C13|1S34 (lower)' and '2C13|1S34 (upper)' with its range over every possible split; heavier columns whose value depends on the split get these columns too.
+
 
 Jørn Dietze, UiT -The Arctic University of Norway, 2022
